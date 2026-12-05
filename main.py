@@ -1,4 +1,5 @@
 from pathlib import Path
+import math
 import sys
 import time
 import cv2
@@ -8,20 +9,64 @@ from mediapipe.tasks.python import BaseOptions, vision
 PROJECT_DIR = Path(__file__).resolve().parent
 EARTH_IMAGE_PATH = PROJECT_DIR / "earth_atmos_2048.jpg"
 HAND_MODEL_PATH = PROJECT_DIR / "hand_landmarker.task"
+PINCH_THRESHOLD = 0.35
+
+
+def measure_pinch(hand_landmarks, frame_width: int, frame_height: int) -> tuple[float, bool]:
+    """Compute pinch ratio |p4 - p8| / |p0 - p9| and whether it counts as a pinch."""
+    p0 = hand_landmarks[0]  # wrist
+    p4 = hand_landmarks[4]  # thumb tip
+    p8 = hand_landmarks[8]  # index fingertip
+    p9 = hand_landmarks[9]  # middle-finger base (MCP)
+
+    thumb_index_dist = math.hypot(
+        (p4.x - p8.x) * frame_width,
+        (p4.y - p8.y) * frame_height,
+    )
+    palm_size = math.hypot(
+        (p0.x - p9.x) * frame_width,
+        (p0.y - p9.y) * frame_height,
+    )
+
+    if palm_size <= 1e-6:
+        return float("inf"), False
+
+    pinch_ratio = thumb_index_dist / palm_size
+    return pinch_ratio, pinch_ratio < PINCH_THRESHOLD
 
 
 def draw_hand_skeletons(frame, hand_landmarks_list) -> None:
-    """Draw 21 landmarks and skeleton connections for each detected hand."""
+    """Draw 21 landmarks, skeleton connections, and pinch indicator for each hand."""
     landmark_style = vision.drawing_styles.get_default_hand_landmarks_style()
     connection_style = vision.drawing_styles.get_default_hand_connections_style()
+    h, w = frame.shape[:2]
 
-    for hand_landmarks in hand_landmarks_list:
+    for idx, hand_landmarks in enumerate(hand_landmarks_list):
         vision.drawing_utils.draw_landmarks(
             frame,
             hand_landmarks,
             vision.HandLandmarksConnections.HAND_CONNECTIONS,
             landmark_style,
             connection_style,
+        )
+
+        pinch_ratio, is_pinch = measure_pinch(hand_landmarks, w, h)
+        p4_px = (int(hand_landmarks[4].x * w), int(hand_landmarks[4].y * h))
+        p8_px = (int(hand_landmarks[8].x * w), int(hand_landmarks[8].y * h))
+        color = (0, 255, 0) if is_pinch else (0, 200, 255)
+
+        cv2.line(frame, p4_px, p8_px, color, 2)
+        status = "PINCH" if is_pinch else "OPEN"
+        label = f"Hand {idx + 1}: {pinch_ratio:.2f} [{status}]"
+        cv2.putText(
+            frame,
+            label,
+            (10, 30 + idx * 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            color,
+            2,
+            cv2.LINE_AA,
         )
 
 
