@@ -112,14 +112,14 @@ def overlay_earth_sphere(
 
 
 def draw_hand_skeletons(
-    frame, hand_landmarks_list
-) -> tuple[list[tuple[int, int]], tuple[int, int] | None]:
+    frame, hand_landmarks_list, handedness_list
+) -> tuple[list[tuple[int, int]], tuple[tuple[int, int], int] | None]:
     """Draw 21 landmarks, skeleton connections, pinch/spin indicators, and return gestures."""
     landmark_style = vision.drawing_styles.get_default_hand_landmarks_style()
     connection_style = vision.drawing_styles.get_default_hand_connections_style()
     h, w = frame.shape[:2]
     active_pinches: list[tuple[int, int]] = []
-    two_finger_pos: tuple[int, int] | None = None
+    two_finger_spin: tuple[tuple[int, int], int] | None = None
 
     for idx, hand_landmarks in enumerate(hand_landmarks_list):
         vision.drawing_utils.draw_landmarks(
@@ -130,25 +130,32 @@ def draw_hand_skeletons(
             connection_style,
         )
 
+        # Unflipped webcam: MediaPipe's selfie-mode "Left" is user's physical Right hand.
+        mp_label = handedness_list[idx][0].category_name if idx < len(handedness_list) and handedness_list[idx] else "Right"
+        physical_hand = "Right" if mp_label == "Left" else "Left"
+        # +1 spins Earth left (+yaw), -1 spins Earth right (-yaw)
+        spin_dir = 1 if physical_hand == "Right" else -1
+
         pinch_ratio, is_pinch, pinch_pos = measure_pinch(hand_landmarks, w, h)
         two_up = (not is_pinch) and is_two_fingers_raised(hand_landmarks)
 
         if is_pinch:
             active_pinches.append(pinch_pos)
-        elif two_up and two_finger_pos is None:
-            two_finger_pos = (
+        elif two_up and two_finger_spin is None:
+            pos = (
                 int((hand_landmarks[8].x + hand_landmarks[12].x) * 0.5 * w),
                 int((hand_landmarks[8].y + hand_landmarks[12].y) * 0.5 * h),
             )
-            cv2.circle(frame, two_finger_pos, 8, (255, 180, 0), -1)
+            two_finger_spin = (pos, spin_dir)
+            cv2.circle(frame, pos, 8, (255, 180, 0), -1)
 
         p4_px = (int(hand_landmarks[4].x * w), int(hand_landmarks[4].y * h))
         p8_px = (int(hand_landmarks[8].x * w), int(hand_landmarks[8].y * h))
         color = (0, 255, 0) if is_pinch else ((255, 180, 0) if two_up else (0, 200, 255))
 
         cv2.line(frame, p4_px, p8_px, color, 2)
-        status = "PINCH" if is_pinch else ("2-FINGER SPIN" if two_up else "OPEN")
-        label = f"Hand {idx + 1}: {pinch_ratio:.2f} [{status}]"
+        status = "PINCH" if is_pinch else (f"SPIN {physical_hand.upper()}" if two_up else "OPEN")
+        label = f"{physical_hand} Hand: {pinch_ratio:.2f} [{status}]"
         cv2.putText(
             frame,
             label,
@@ -160,7 +167,7 @@ def draw_hand_skeletons(
             cv2.LINE_AA,
         )
 
-    return active_pinches, two_finger_pos
+    return active_pinches, two_finger_spin
 
 
 def main() -> int:
@@ -217,9 +224,11 @@ def main() -> int:
 
                 result = landmarker.detect_for_video(mp_image, timestamp_ms)
                 if result.hand_landmarks:
-                    active_pinches, two_finger_pos = draw_hand_skeletons(frame, result.hand_landmarks)
+                    active_pinches, two_finger_spin = draw_hand_skeletons(
+                        frame, result.hand_landmarks, result.handedness
+                    )
                 else:
-                    active_pinches, two_finger_pos = [], None
+                    active_pinches, two_finger_spin = [], None
 
                 if len(active_pinches) == 2:
                     p1, p2 = active_pinches
@@ -229,12 +238,16 @@ def main() -> int:
                         int(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 0.5),
                     )
 
-                if two_finger_pos is not None:
+                if two_finger_spin is not None:
+                    two_finger_pos, spin_dir = two_finger_spin
                     if prev_two_finger_pos is not None:
-                        dx = two_finger_pos[0] - prev_two_finger_pos[0]
-                        if abs(dx) > 2.0:
-                            # Moving fingers left (dx < 0) spins Earth left (+yaw); right (dx > 0) spins right (-yaw)
-                            rotation_speed = (-dx / dt) * SPIN_SENSITIVITY
+                        move_dist = math.hypot(
+                            two_finger_pos[0] - prev_two_finger_pos[0],
+                            two_finger_pos[1] - prev_two_finger_pos[1],
+                        )
+                        if move_dist > 2.0:
+                            movement_speed = move_dist / dt
+                            rotation_speed = spin_dir * movement_speed * SPIN_SENSITIVITY
                     prev_two_finger_pos = two_finger_pos
                 else:
                     prev_two_finger_pos = None
