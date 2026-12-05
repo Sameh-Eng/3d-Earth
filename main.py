@@ -186,6 +186,12 @@ def main() -> int:
         print("Error: Could not open webcam (index 0).", file=sys.stderr)
         return 1
 
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+    cv2.namedWindow("Webcam", cv2.WINDOW_NORMAL)
+    is_fullscreen = False
+
     options = vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(HAND_MODEL_PATH)),
         running_mode=vision.RunningMode.VIDEO,
@@ -272,9 +278,16 @@ def main() -> int:
 
                 cv2.imshow("Webcam", frame)
 
+                if cv2.getWindowProperty("Webcam", cv2.WND_PROP_VISIBLE) < 1:
+                    break
+
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
+                if key == ord("f"):
+                    is_fullscreen = not is_fullscreen
+                    mode = cv2.WINDOW_FULLSCREEN if is_fullscreen else cv2.WINDOW_NORMAL
+                    cv2.setWindowProperty("Webcam", cv2.WND_PROP_FULLSCREEN, mode)
     finally:
         cap.release()
         cv2.destroyAllWindows()
