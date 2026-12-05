@@ -12,6 +12,17 @@ EARTH_IMAGE_PATH = PROJECT_DIR / "earth_atmos_2048.jpg"
 HAND_MODEL_PATH = PROJECT_DIR / "hand_landmarker.task"
 PINCH_THRESHOLD = 0.35
 MIN_SPHERE_RADIUS = 20
+SPIN_SENSITIVITY = 0.008  # rad/s per pixel/s of two-finger movement
+FRICTION_DECAY = 2.5      # exponential damping rate (1/s) when released
+
+
+def is_two_fingers_raised(hand_landmarks) -> bool:
+    """Return True when index and middle fingers are raised and ring/pinky are lowered."""
+    index_up = hand_landmarks[8].y < hand_landmarks[6].y
+    middle_up = hand_landmarks[12].y < hand_landmarks[10].y
+    ring_down = hand_landmarks[16].y > hand_landmarks[14].y
+    pinky_down = hand_landmarks[20].y > hand_landmarks[18].y
+    return index_up and middle_up and ring_down and pinky_down
 
 
 def measure_pinch(hand_landmarks, frame_width: int, frame_height: int) -> tuple[float, bool, tuple[int, int]]:
@@ -100,12 +111,15 @@ def overlay_earth_sphere(
     roi[mask] = shaded_patch[mask]
 
 
-def draw_hand_skeletons(frame, hand_landmarks_list) -> list[tuple[int, int]]:
-    """Draw 21 landmarks, skeleton connections, pinch indicator, and return active pinch positions."""
+def draw_hand_skeletons(
+    frame, hand_landmarks_list
+) -> tuple[list[tuple[int, int]], tuple[int, int] | None]:
+    """Draw 21 landmarks, skeleton connections, pinch/spin indicators, and return gestures."""
     landmark_style = vision.drawing_styles.get_default_hand_landmarks_style()
     connection_style = vision.drawing_styles.get_default_hand_connections_style()
     h, w = frame.shape[:2]
     active_pinches: list[tuple[int, int]] = []
+    two_finger_pos: tuple[int, int] | None = None
 
     for idx, hand_landmarks in enumerate(hand_landmarks_list):
         vision.drawing_utils.draw_landmarks(
@@ -117,15 +131,23 @@ def draw_hand_skeletons(frame, hand_landmarks_list) -> list[tuple[int, int]]:
         )
 
         pinch_ratio, is_pinch, pinch_pos = measure_pinch(hand_landmarks, w, h)
+        two_up = (not is_pinch) and is_two_fingers_raised(hand_landmarks)
+
         if is_pinch:
             active_pinches.append(pinch_pos)
+        elif two_up and two_finger_pos is None:
+            two_finger_pos = (
+                int((hand_landmarks[8].x + hand_landmarks[12].x) * 0.5 * w),
+                int((hand_landmarks[8].y + hand_landmarks[12].y) * 0.5 * h),
+            )
+            cv2.circle(frame, two_finger_pos, 8, (255, 180, 0), -1)
 
         p4_px = (int(hand_landmarks[4].x * w), int(hand_landmarks[4].y * h))
         p8_px = (int(hand_landmarks[8].x * w), int(hand_landmarks[8].y * h))
-        color = (0, 255, 0) if is_pinch else (0, 200, 255)
+        color = (0, 255, 0) if is_pinch else ((255, 180, 0) if two_up else (0, 200, 255))
 
         cv2.line(frame, p4_px, p8_px, color, 2)
-        status = "PINCH" if is_pinch else "OPEN"
+        status = "PINCH" if is_pinch else ("2-FINGER SPIN" if two_up else "OPEN")
         label = f"Hand {idx + 1}: {pinch_ratio:.2f} [{status}]"
         cv2.putText(
             frame,
@@ -138,7 +160,7 @@ def draw_hand_skeletons(frame, hand_landmarks_list) -> list[tuple[int, int]]:
             cv2.LINE_AA,
         )
 
-    return active_pinches
+    return active_pinches, two_finger_pos
 
 
 def main() -> int:
@@ -167,7 +189,12 @@ def main() -> int:
     )
 
     last_timestamp_ms = -1
+    last_frame_time = time.monotonic()
     yaw = 0.0
+    rotation_speed = 0.0
+    earth_center: tuple[int, int] | None = None
+    earth_radius = MIN_SPHERE_RADIUS
+    prev_two_finger_pos: tuple[int, int] | None = None
 
     try:
         with vision.HandLandmarker.create_from_options(options) as landmarker:
@@ -177,26 +204,61 @@ def main() -> int:
                     print("Error: Failed to read frame from webcam.", file=sys.stderr)
                     return 1
 
+                now = time.monotonic()
+                dt = max(1e-3, min(now - last_frame_time, 0.1))
+                last_frame_time = now
+
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-                now_ms = int(time.monotonic() * 1000)
+                now_ms = int(now * 1000)
                 timestamp_ms = max(last_timestamp_ms + 1, now_ms)
                 last_timestamp_ms = timestamp_ms
 
                 result = landmarker.detect_for_video(mp_image, timestamp_ms)
-                active_pinches = (
-                    draw_hand_skeletons(frame, result.hand_landmarks)
-                    if result.hand_landmarks
-                    else []
-                )
+                if result.hand_landmarks:
+                    active_pinches, two_finger_pos = draw_hand_skeletons(frame, result.hand_landmarks)
+                else:
+                    active_pinches, two_finger_pos = [], None
 
                 if len(active_pinches) == 2:
                     p1, p2 = active_pinches
-                    center = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
-                    radius = max(MIN_SPHERE_RADIUS, int(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 0.5))
-                    overlay_earth_sphere(frame, earth_img, center, radius, yaw)
-                    yaw += 0.03
+                    earth_center = ((p1[0] + p2[0]) // 2, (p1[1] + p2[1]) // 2)
+                    earth_radius = max(
+                        MIN_SPHERE_RADIUS,
+                        int(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 0.5),
+                    )
+
+                if two_finger_pos is not None:
+                    if prev_two_finger_pos is not None:
+                        move_dist = math.hypot(
+                            two_finger_pos[0] - prev_two_finger_pos[0],
+                            two_finger_pos[1] - prev_two_finger_pos[1],
+                        )
+                        if move_dist > 2.0:
+                            movement_speed = move_dist / dt
+                            rotation_speed = movement_speed * SPIN_SENSITIVITY
+                    prev_two_finger_pos = two_finger_pos
+                else:
+                    prev_two_finger_pos = None
+                    rotation_speed *= math.exp(-FRICTION_DECAY * dt)
+                    if rotation_speed < 0.01:
+                        rotation_speed = 0.0
+
+                yaw += rotation_speed * dt
+
+                if earth_center is not None:
+                    overlay_earth_sphere(frame, earth_img, earth_center, earth_radius, yaw)
+                    cv2.putText(
+                        frame,
+                        f"Spin: {rotation_speed:.2f} rad/s",
+                        (10, 90),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (255, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
 
                 cv2.imshow("Webcam", frame)
 
