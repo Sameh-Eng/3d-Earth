@@ -231,18 +231,15 @@ def main() -> int:
 
                 if two_finger_pos is not None:
                     if prev_two_finger_pos is not None:
-                        move_dist = math.hypot(
-                            two_finger_pos[0] - prev_two_finger_pos[0],
-                            two_finger_pos[1] - prev_two_finger_pos[1],
-                        )
-                        if move_dist > 2.0:
-                            movement_speed = move_dist / dt
-                            rotation_speed = movement_speed * SPIN_SENSITIVITY
+                        dx = two_finger_pos[0] - prev_two_finger_pos[0]
+                        if abs(dx) > 2.0:
+                            # Moving fingers left (dx < 0) spins Earth left (+yaw); right (dx > 0) spins right (-yaw)
+                            rotation_speed = (-dx / dt) * SPIN_SENSITIVITY
                     prev_two_finger_pos = two_finger_pos
                 else:
                     prev_two_finger_pos = None
                     rotation_speed *= math.exp(-FRICTION_DECAY * dt)
-                    if rotation_speed < 0.01:
+                    if abs(rotation_speed) < 0.01:
                         rotation_speed = 0.0
 
                 yaw += rotation_speed * dt
